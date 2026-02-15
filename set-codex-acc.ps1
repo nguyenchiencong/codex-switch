@@ -157,16 +157,28 @@ function Select-AccountInteractive {
         Write-Host ("[{0}] {1} {2}" -f ($i + 1), $marker, $name)
     }
 
-    $choice = Read-Host "Enter number"
-    $selectedIndex = 0
-    if (-not [int]::TryParse($choice, [ref]$selectedIndex)) {
-        throw "Invalid selection."
-    }
-    if ($selectedIndex -lt 1 -or $selectedIndex -gt $accounts.Count) {
-        throw "Selection out of range."
+    if ([Console]::IsInputRedirected) {
+        throw "Interactive selection requires a TTY. Use: ./set-codex-acc.ps1 use <name>"
     }
 
-    return $accounts[$selectedIndex - 1]
+    $choice = (Read-Host "Enter number or account name").Trim()
+    if ([string]::IsNullOrWhiteSpace($choice)) {
+        throw "No selection provided."
+    }
+
+    $selectedIndex = 0
+    if ([int]::TryParse($choice, [ref]$selectedIndex)) {
+        if ($selectedIndex -lt 1 -or $selectedIndex -gt $accounts.Count) {
+            throw "Selection out of range."
+        }
+        return $accounts[$selectedIndex - 1]
+    }
+
+    if ($accounts -contains $choice) {
+        return $choice
+    }
+
+    throw "Invalid selection. Enter a number from the list or an exact account name."
 }
 
 function Show-Accounts {
