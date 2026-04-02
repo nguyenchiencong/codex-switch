@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet("save", "use", "login", "rm", "list", "current")]
+    [ValidateSet("save", "use", "login", "rm", "list", "current", "usage")]
     [string]$Command = "use",
 
     [Parameter(Position=1)]
@@ -370,6 +370,329 @@ function Select-AccountInteractive {
     throw "Invalid selection. Enter a number from the list or an exact account name."
 }
 
+function Get-CodexCommandPath {
+    $command = Get-Command codex -ErrorAction SilentlyContinue
+    if (-not $command) {
+        throw "The 'codex' command was not found in PATH."
+    }
+
+    return $command.Source
+}
+
+function Get-FreeTcpPort {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        $listener.Stop()
+    }
+}
+
+function Connect-WebSocketWithRetry {
+    param(
+        [string]$Uri,
+        [int]$TimeoutMs = 10000
+    )
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $lastError = $null
+
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $socket = [System.Net.WebSockets.ClientWebSocket]::new()
+        $cts = [System.Threading.CancellationTokenSource]::new(1500)
+
+        try {
+            $socket.ConnectAsync([Uri]$Uri, $cts.Token).GetAwaiter().GetResult() | Out-Null
+            return $socket
+        } catch {
+            $lastError = $_
+            $socket.Dispose()
+            Start-Sleep -Milliseconds 200
+        } finally {
+            $cts.Dispose()
+        }
+    }
+
+    throw "Failed to connect to Codex app-server at $Uri. $($lastError.Exception.Message)"
+}
+
+function Send-WebSocketJson {
+    param(
+        [System.Net.WebSockets.ClientWebSocket]$Socket,
+        [string]$Json
+    )
+
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
+    $segment = [ArraySegment[byte]]::new($bytes)
+    $Socket.SendAsync(
+        $segment,
+        [System.Net.WebSockets.WebSocketMessageType]::Text,
+        $true,
+        [System.Threading.CancellationToken]::None
+    ).GetAwaiter().GetResult() | Out-Null
+}
+
+function Receive-WebSocketJson {
+    param(
+        [System.Net.WebSockets.ClientWebSocket]$Socket,
+        [int]$TimeoutMs = 5000
+    )
+
+    $buffer = New-Object byte[] 65536
+    $segment = [ArraySegment[byte]]::new($buffer)
+    $cts = [System.Threading.CancellationTokenSource]::new($TimeoutMs)
+
+    try {
+        $result = $Socket.ReceiveAsync($segment, $cts.Token).GetAwaiter().GetResult()
+        if ($result.Count -eq 0) {
+            throw "Codex app-server closed the WebSocket before replying."
+        }
+
+        return [System.Text.Encoding]::UTF8.GetString($buffer, 0, $result.Count)
+    } finally {
+        $cts.Dispose()
+    }
+}
+
+function Receive-WebSocketResponse {
+    param(
+        [System.Net.WebSockets.ClientWebSocket]$Socket,
+        [int]$ExpectedId,
+        [int]$TimeoutMs = 10000
+    )
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $lastPayload = $null
+
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $remainingMs = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        $payloadText = Receive-WebSocketJson -Socket $Socket -TimeoutMs $remainingMs
+
+        try {
+            $payload = $payloadText | ConvertFrom-Json
+        } catch {
+            $lastPayload = $payloadText
+            continue
+        }
+
+        $lastPayload = $payload
+        if ($payload.PSObject.Properties.Name -notcontains "id") {
+            continue
+        }
+
+        if ($payload.id -eq $ExpectedId) {
+            return $payload
+        }
+    }
+
+    $details = if ($lastPayload -is [string]) { $lastPayload } elseif ($lastPayload) { $lastPayload | ConvertTo-Json -Depth 10 -Compress } else { "no payload received" }
+    throw "Timed out waiting for Codex app-server response id $ExpectedId. Last payload: $details"
+}
+
+function Invoke-CodexRateLimitsRead {
+    param([string]$AccountPath)
+
+    if (-not (Test-Path $AccountPath)) {
+        throw "Account file not found: $AccountPath"
+    }
+
+    $codexCommand = Get-CodexCommandPath
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-switch-usage-" + [System.Guid]::NewGuid().ToString("N"))
+    $tempCodexDir = Join-Path $tempRoot ".codex"
+    $socket = $null
+    $job = $null
+
+    try {
+        Ensure-Dir $tempCodexDir
+        Copy-Item -Path $AccountPath -Destination (Join-Path $tempCodexDir "auth.json") -Force
+
+        $port = Get-FreeTcpPort
+        $listenUri = "ws://127.0.0.1:$port"
+
+        $job = Start-Job -ScriptBlock {
+            param($CodexCommand, $TempRoot, $TempCodexDir, $Port)
+
+            $ErrorActionPreference = "Stop"
+            $env:CODEX_HOME = $TempCodexDir
+            $env:HOME = $TempRoot
+            $env:USERPROFILE = $TempRoot
+            $env:APPDATA = Join-Path $TempRoot "AppData\Roaming"
+            $env:LOCALAPPDATA = Join-Path $TempRoot "AppData\Local"
+            $env:XDG_CONFIG_HOME = Join-Path $TempRoot ".config"
+            $env:HOMEDRIVE = [System.IO.Path]::GetPathRoot($TempRoot).TrimEnd('\')
+            $env:HOMEPATH = $TempRoot.Substring([System.IO.Path]::GetPathRoot($TempRoot).Length - 1)
+
+            New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA, $env:XDG_CONFIG_HOME | Out-Null
+
+            & $CodexCommand app-server --listen ("ws://127.0.0.1:{0}" -f $Port)
+        } -ArgumentList $codexCommand, $tempRoot, $tempCodexDir, $port
+
+        $socket = Connect-WebSocketWithRetry -Uri $listenUri
+
+        Send-WebSocketJson -Socket $socket -Json '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-switch","title":null,"version":"1.0.0"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":[]}}}'
+        $initPayload = Receive-WebSocketResponse -Socket $socket -ExpectedId 1
+        if ($initPayload.PSObject.Properties.Name -contains "error") {
+            throw "Codex initialize failed: $($initPayload.error.message)"
+        }
+        if ($initPayload.PSObject.Properties.Name -notcontains "result") {
+            throw "Codex initialize returned no result payload."
+        }
+
+        Send-WebSocketJson -Socket $socket -Json '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":null}'
+        $ratePayload = Receive-WebSocketResponse -Socket $socket -ExpectedId 2
+        if ($ratePayload.PSObject.Properties.Name -contains "error") {
+            throw "Codex rate limit lookup failed: $($ratePayload.error.message)"
+        }
+        if ($ratePayload.PSObject.Properties.Name -notcontains "result") {
+            throw "Codex rate limit lookup returned no result payload."
+        }
+
+        return $ratePayload.result
+    } finally {
+        if ($socket) {
+            $socket.Dispose()
+        }
+
+        if ($job) {
+            Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+
+        if (Test-Path $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-RateLimitSnapshots {
+    param($RateLimitResult)
+
+    $snapshots = @()
+
+    if ($RateLimitResult.rateLimits) {
+        $snapshots += $RateLimitResult.rateLimits
+    }
+
+    if ($RateLimitResult.rateLimitsByLimitId) {
+        $snapshots += @($RateLimitResult.rateLimitsByLimitId.PSObject.Properties |
+            ForEach-Object { $_.Value } |
+            Where-Object { $_ })
+    }
+
+    return @($snapshots | Where-Object { $_ } | Select-Object -Unique)
+}
+
+function Get-WeeklyRateLimitWindow {
+    param($RateLimitResult)
+
+    $candidates = @()
+    foreach ($snapshot in Get-RateLimitSnapshots $RateLimitResult) {
+        foreach ($window in @($snapshot.primary, $snapshot.secondary)) {
+            if (-not $window) {
+                continue
+            }
+
+            $candidates += [pscustomobject]@{
+                Snapshot = $snapshot
+                Window = $window
+            }
+        }
+    }
+
+    if ($candidates.Count -eq 0) {
+        return $null
+    }
+
+    $weekly = $candidates |
+        Where-Object { $_.Window.windowDurationMins -eq 10080 } |
+        Select-Object -First 1
+    if ($weekly) {
+        return $weekly
+    }
+
+    return $candidates |
+        Sort-Object { $_.Window.windowDurationMins } -Descending |
+        Select-Object -First 1
+}
+
+function Format-Percent {
+    param([double]$Value)
+
+    if ([math]::Abs($Value - [math]::Round($Value)) -lt 0.05) {
+        return ("{0:0}" -f $Value)
+    }
+
+    return ("{0:0.0}" -f $Value)
+}
+
+function Format-ResetTime {
+    param($UnixSeconds)
+
+    if ($null -eq $UnixSeconds) {
+        return "unknown"
+    }
+
+    return [DateTimeOffset]::FromUnixTimeSeconds([int64]$UnixSeconds).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz")
+}
+
+function Get-UsageReportLine {
+    param(
+        [string]$AccountName,
+        [string]$CurrentAccountName
+    )
+
+    $accountPath = Get-AccountFilePath $AccountName
+    $rateLimitResult = Invoke-CodexRateLimitsRead $accountPath
+    $weeklyWindow = Get-WeeklyRateLimitWindow $rateLimitResult
+
+    if (-not $weeklyWindow) {
+        throw "No usage window was returned by Codex."
+    }
+
+    $usedPercent = [double]$weeklyWindow.Window.usedPercent
+    $remainingPercent = [math]::Max(0, 100 - $usedPercent)
+    $resetText = Format-ResetTime $weeklyWindow.Window.resetsAt
+    $planType = if ($weeklyWindow.Snapshot.planType) { $weeklyWindow.Snapshot.planType } else { "unknown" }
+    $windowMinutes = $weeklyWindow.Window.windowDurationMins
+    $windowLabel = if ($windowMinutes -eq 10080) { "weekly" } else { "$windowMinutes-min" }
+    $marker = if ($AccountName -eq $CurrentAccountName) { "*" } else { " " }
+
+    return "$marker $AccountName  $windowLabel remaining: $(Format-Percent $remainingPercent)%  reset: $resetText  plan: $planType"
+}
+
+function Show-Usage {
+    param([string]$RawName)
+
+    $current = Get-CurrentAccountName
+    $accounts = @(if ($RawName) {
+        @((Normalize-AccountName $RawName))
+    } else {
+        @(Get-AccountNames)
+    })
+
+    if ($accounts.Count -eq 0) {
+        Write-Host "No saved Codex accounts. Run: ./set-codex-acc.ps1 save <name>" -ForegroundColor Yellow
+        return
+    }
+
+    foreach ($account in $accounts) {
+        $accountPath = Get-AccountFilePath $account
+        if (-not (Test-Path $accountPath)) {
+            throw "Account '$account' not found at $accountPath"
+        }
+    }
+
+    foreach ($account in $accounts) {
+        try {
+            Write-Host (Get-UsageReportLine -AccountName $account -CurrentAccountName $current)
+        } catch {
+            $marker = if ($account -eq $current) { "*" } else { " " }
+            Write-Host "$marker $account  usage lookup failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+
 function Show-Accounts {
     $accounts = @(Get-AccountNames)
     if ($accounts.Count -eq 0) {
@@ -418,6 +741,9 @@ try {
         }
         "current" {
             Show-Current
+        }
+        "usage" {
+            Show-Usage $Name
         }
         default {
             throw "Unknown command '$Command'"
