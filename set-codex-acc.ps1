@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet("save", "use", "list", "current")]
+    [ValidateSet("save", "use", "login", "rm", "list", "current")]
     [string]$Command = "use",
 
     [Parameter(Position=1)]
-    [string]$Name
+    [string]$Name,
+
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +21,7 @@ $accountsDir = Join-Path $codexDir "accounts"
 $authPath = Join-Path $codexDir "auth.json"
 $currentNamePath = Join-Path $codexDir "current"
 $accountNamePattern = "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+$ExtraArgs = @($ExtraArgs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 function Normalize-AccountName {
     param([string]$RawName)
@@ -43,6 +47,21 @@ function Get-AccountFilePath {
     Join-Path $accountsDir "$AccountName.json"
 }
 
+function Get-AuthAccountId {
+    param([string]$Path)
+
+    if (-not (Test-Path $Path)) {
+        return $null
+    }
+
+    try {
+        $auth = Get-Content -Path $Path -Raw | ConvertFrom-Json
+        return $auth.tokens.account_id
+    } catch {
+        return $null
+    }
+}
+
 function Ensure-Dir {
     param([string]$Path)
     if (-not (Test-Path $Path)) {
@@ -61,10 +80,24 @@ function Get-AccountNames {
 }
 
 function Get-CurrentAccountName {
-    if (Test-Path $currentNamePath) {
+    $liveAccountId = Get-AuthAccountId $authPath
+
+    if ((Test-Path $currentNamePath) -and $liveAccountId) {
         $current = (Get-Content $currentNamePath -Raw).Trim()
         if (-not [string]::IsNullOrWhiteSpace($current)) {
-            return $current
+            $currentPath = Get-AccountFilePath $current
+            if ((Get-AuthAccountId $currentPath) -eq $liveAccountId) {
+                return $current
+            }
+        }
+    }
+
+    if ($liveAccountId) {
+        foreach ($account in Get-AccountNames) {
+            $accountPath = Get-AccountFilePath $account
+            if ((Get-AuthAccountId $accountPath) -eq $liveAccountId) {
+                return $account
+            }
         }
     }
 
@@ -102,8 +135,32 @@ function Set-CurrentAccountName {
     Set-Content -Path $currentNamePath -Value "$AccountName`n" -Encoding utf8
 }
 
+function Clear-CurrentAccountName {
+    if (Test-Path $currentNamePath) {
+        Remove-Item -Path $currentNamePath -Force
+    }
+}
+
+function Sync-CurrentAccountSnapshot {
+    $current = Get-CurrentAccountName
+    if (-not $current) {
+        return
+    }
+
+    if (-not (Test-Path $authPath)) {
+        return
+    }
+
+    $destination = Get-AccountFilePath $current
+    Ensure-Dir $accountsDir
+    Copy-Item -Path $authPath -Destination $destination -Force
+}
+
 function Save-Account {
-    param([string]$RawName)
+    param(
+        [string]$RawName,
+        [switch]$SetCurrent = $true
+    )
 
     $accountName = Normalize-AccountName $RawName
     if (-not (Test-Path $authPath)) {
@@ -113,8 +170,113 @@ function Save-Account {
     Ensure-Dir $accountsDir
     $destination = Get-AccountFilePath $accountName
     Copy-Item -Path $authPath -Destination $destination -Force
+    if ($SetCurrent) {
+        Set-CurrentAccountName $accountName
+    }
 
     Write-Host "Saved current Codex auth as '$accountName'." -ForegroundColor Green
+}
+
+function Login-Account {
+    param(
+        [string]$RawName,
+        [string[]]$LoginArgs = @()
+    )
+
+    $accountName = Normalize-AccountName $RawName
+    Ensure-Dir $accountsDir
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-switch-login-" + [System.Guid]::NewGuid().ToString("N"))
+    $tempCodexDir = Join-Path $tempRoot ".codex"
+    $mainAuthBackupPath = Join-Path $tempRoot "main-auth-backup.json"
+
+    $oldHome = $env:HOME
+    $oldUserProfile = $env:USERPROFILE
+    $oldAppData = $env:APPDATA
+    $oldLocalAppData = $env:LOCALAPPDATA
+    $oldXdgConfigHome = $env:XDG_CONFIG_HOME
+    $oldHomeDrive = $env:HOMEDRIVE
+    $oldHomePath = $env:HOMEPATH
+    $originalMainAuthExists = Test-Path $authPath
+
+    try {
+        Ensure-Dir $tempCodexDir
+        if ($originalMainAuthExists) {
+            Copy-Item -Path $authPath -Destination $mainAuthBackupPath -Force
+        }
+
+        Write-Host "Launching Codex login in isolated temp home for '$accountName'..." -ForegroundColor Cyan
+
+        $env:HOME = $tempRoot
+        $env:USERPROFILE = $tempRoot
+        $env:APPDATA = Join-Path $tempRoot "AppData\Roaming"
+        $env:LOCALAPPDATA = Join-Path $tempRoot "AppData\Local"
+        $env:XDG_CONFIG_HOME = Join-Path $tempRoot ".config"
+        $env:HOMEDRIVE = [System.IO.Path]::GetPathRoot($tempRoot).TrimEnd('\')
+        $env:HOMEPATH = $tempRoot.Substring([System.IO.Path]::GetPathRoot($tempRoot).Length - 1)
+
+        Ensure-Dir $env:APPDATA
+        Ensure-Dir $env:LOCALAPPDATA
+        Ensure-Dir $env:XDG_CONFIG_HOME
+
+        $LoginArgs = @($LoginArgs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($LoginArgs.Count -gt 0) {
+            & codex login @LoginArgs
+        } else {
+            & codex login
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "codex login failed with exit code $LASTEXITCODE"
+        }
+
+        $candidateAuthPaths = @(
+            Join-Path $tempRoot ".codex\auth.json"
+            Join-Path $env:APPDATA ".codex\auth.json"
+            Join-Path $env:LOCALAPPDATA ".codex\auth.json"
+            Join-Path $env:XDG_CONFIG_HOME ".codex\auth.json"
+        ) | Where-Object { Test-Path $_ }
+
+        $discoveredAuthPaths = @(Get-ChildItem -Path $tempRoot -Filter "auth.json" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '[\\/]\\.codex[\\/]' } |
+            Select-Object -ExpandProperty FullName -Unique)
+
+        $authCandidates = @($candidateAuthPaths + $discoveredAuthPaths | Select-Object -Unique)
+        if ($authCandidates.Count -eq 0 -and (Test-Path $authPath)) {
+            $mainAuthChanged = $true
+            if ($originalMainAuthExists -and (Test-Path $mainAuthBackupPath)) {
+                $mainAuthChanged = (Get-FileHash $authPath -Algorithm SHA256).Hash -ne (Get-FileHash $mainAuthBackupPath -Algorithm SHA256).Hash
+            }
+
+            if ($mainAuthChanged) {
+                $authCandidates = @($authPath)
+            }
+        }
+
+        if ($authCandidates.Count -eq 0) {
+            throw "Login completed but no auth file was found anywhere under $tempRoot, and the main auth file did not change"
+        }
+
+        Copy-Item -Path $authCandidates[0] -Destination (Get-AccountFilePath $accountName) -Force
+        Write-Host "Imported login as '$accountName' without changing the active main-home account." -ForegroundColor Green
+    } finally {
+        if (Test-Path $mainAuthBackupPath) {
+            Copy-Item -Path $mainAuthBackupPath -Destination $authPath -Force
+        } elseif ((Test-Path $authPath) -and (-not $originalMainAuthExists)) {
+            Remove-Item -Path $authPath -Force
+        }
+
+        $env:HOME = $oldHome
+        $env:USERPROFILE = $oldUserProfile
+        $env:APPDATA = $oldAppData
+        $env:LOCALAPPDATA = $oldLocalAppData
+        $env:XDG_CONFIG_HOME = $oldXdgConfigHome
+        $env:HOMEDRIVE = $oldHomeDrive
+        $env:HOMEPATH = $oldHomePath
+
+        if (Test-Path $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Use-Account {
@@ -128,6 +290,7 @@ function Use-Account {
 
     Ensure-Dir $codexDir
     Ensure-Dir $accountsDir
+    Sync-CurrentAccountSnapshot
 
     if ($IsWindows) {
         Copy-Item -Path $source -Destination $authPath -Force
@@ -140,6 +303,32 @@ function Use-Account {
 
     Set-CurrentAccountName $accountName
     Write-Host "Switched Codex auth to '$accountName'." -ForegroundColor Green
+}
+
+function Remove-Account {
+    param([string]$RawName)
+
+    $accountName = Normalize-AccountName $RawName
+    $source = Get-AccountFilePath $accountName
+    if (-not (Test-Path $source)) {
+        throw "Account '$accountName' not found at $source"
+    }
+
+    $current = Get-CurrentAccountName
+    if ($current -eq $accountName) {
+        throw "Cannot remove active account '$accountName'. Switch to another account first."
+    }
+
+    Remove-Item -Path $source -Force
+
+    if (Test-Path $currentNamePath) {
+        $marker = (Get-Content $currentNamePath -Raw).Trim()
+        if ($marker -eq $accountName) {
+            Clear-CurrentAccountName
+        }
+    }
+
+    Write-Host "Removed saved Codex account '$accountName'." -ForegroundColor Green
 }
 
 function Select-AccountInteractive {
@@ -215,6 +404,14 @@ try {
                 $Name = Select-AccountInteractive
             }
             Use-Account $Name
+        }
+        "login" {
+            if (-not $Name) { throw "Usage: ./set-codex-acc.ps1 login <name> [codex login args...]" }
+            Login-Account -RawName $Name -LoginArgs $ExtraArgs
+        }
+        "rm" {
+            if (-not $Name) { throw "Usage: ./set-codex-acc.ps1 rm <name>" }
+            Remove-Account $Name
         }
         "list" {
             Show-Accounts
