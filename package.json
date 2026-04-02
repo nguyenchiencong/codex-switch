@@ -1,0 +1,22 @@
+{
+  "name": "codex-switch",
+  "version": "0.1.0",
+  "description": "Codex account switcher packaged as an npm CLI",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lampese/codex-switcher.git"
+  },
+  "bin": {
+    "codex-switch": "bin/codex-switch.js"
+  },
+  "files": [
+    "bin",
+    "set-codex-acc.ps1",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -583,8 +583,11 @@ function Get-RateLimitSnapshots {
     return @($snapshots | Where-Object { $_ } | Select-Object -Unique)
 }
 
-function Get-WeeklyRateLimitWindow {
-    param($RateLimitResult)
+function Get-RateLimitWindow {
+    param(
+        $RateLimitResult,
+        [int]$PreferredWindowMinutes
+    )
 
     $candidates = @()
     foreach ($snapshot in Get-RateLimitSnapshots $RateLimitResult) {
@@ -604,16 +607,29 @@ function Get-WeeklyRateLimitWindow {
         return $null
     }
 
-    $weekly = $candidates |
-        Where-Object { $_.Window.windowDurationMins -eq 10080 } |
+    $preferred = $candidates |
+        Where-Object { $_.Window.windowDurationMins -eq $PreferredWindowMinutes } |
         Select-Object -First 1
-    if ($weekly) {
-        return $weekly
+    if ($preferred) {
+        return $preferred
     }
 
     return $candidates |
         Sort-Object { $_.Window.windowDurationMins } -Descending |
         Select-Object -First 1
+}
+
+function Format-UsageWindow {
+    param(
+        [string]$Label,
+        $Window
+    )
+
+    $usedPercent = [double]$Window.usedPercent
+    $remainingPercent = [math]::Max(0, 100 - $usedPercent)
+    $resetText = Format-ResetTime $Window.resetsAt
+
+    return "$Label remaining: $(Format-Percent $remainingPercent)%  reset: $resetText"
 }
 
 function Format-Percent {
@@ -644,21 +660,24 @@ function Get-UsageReportLine {
 
     $accountPath = Get-AccountFilePath $AccountName
     $rateLimitResult = Invoke-CodexRateLimitsRead $accountPath
-    $weeklyWindow = Get-WeeklyRateLimitWindow $rateLimitResult
+    $weeklyWindow = Get-RateLimitWindow -RateLimitResult $rateLimitResult -PreferredWindowMinutes 10080
+    $fiveHourWindow = Get-RateLimitWindow -RateLimitResult $rateLimitResult -PreferredWindowMinutes 300
 
     if (-not $weeklyWindow) {
         throw "No usage window was returned by Codex."
     }
 
-    $usedPercent = [double]$weeklyWindow.Window.usedPercent
-    $remainingPercent = [math]::Max(0, 100 - $usedPercent)
-    $resetText = Format-ResetTime $weeklyWindow.Window.resetsAt
     $planType = if ($weeklyWindow.Snapshot.planType) { $weeklyWindow.Snapshot.planType } else { "unknown" }
-    $windowMinutes = $weeklyWindow.Window.windowDurationMins
-    $windowLabel = if ($windowMinutes -eq 10080) { "weekly" } else { "$windowMinutes-min" }
     $marker = if ($AccountName -eq $CurrentAccountName) { "*" } else { " " }
+    $usageSegments = @(
+        (Format-UsageWindow -Label "weekly" -Window $weeklyWindow.Window)
+    )
 
-    return "$marker $AccountName  $windowLabel remaining: $(Format-Percent $remainingPercent)%  reset: $resetText  plan: $planType"
+    if ($fiveHourWindow -and $fiveHourWindow.Window.windowDurationMins -eq 300) {
+        $usageSegments += (Format-UsageWindow -Label "5h" -Window $fiveHourWindow.Window)
+    }
+
+    return "$marker $AccountName  $($usageSegments -join '  ')  plan: $planType"
 }
 
 function Show-Usage {
