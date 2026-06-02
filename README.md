@@ -1,9 +1,8 @@
 # codex-switch
 
-`codex-switch` is an npm-installable CLI for managing multiple Codex accounts.
+`codex-switch` is a cross-platform, npm-installable CLI for managing multiple Codex accounts.
 
-It keeps the existing PowerShell implementation as the core logic, while exposing
-it through a stable command name that works cleanly across shells.
+It is written in pure Node.js, running natively and extremely quickly on macOS, Linux, and Windows without needing any shell scripts or extra interpreter runtimes like PowerShell.
 
 ## Features
 
@@ -19,7 +18,6 @@ it through a stable command name that works cleanly across shells.
 ## Requirements
 
 - Node.js 18+
-- PowerShell 7 (`pwsh`) available on `PATH`
 - `codex` available on `PATH`
 - Codex auth file at `~/.codex/auth.json` (for `save` and normal switching flows)
 

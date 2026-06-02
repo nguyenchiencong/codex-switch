@@ -1,5 +1,22 @@
 TRASH.md
 opencode.json
 accounts.json
-# CocoIndex Code (ccc)
-/.cocoindex_code/
+
+# Dependencies
+node_modules/
+package-lock.json
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Project specifics
+TRASH.md
