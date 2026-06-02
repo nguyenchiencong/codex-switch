@@ -13,7 +13,6 @@
   },
   "files": [
     "bin",
-    "set-codex-acc.ps1",
     "README.md"
   ],
   "engines": {

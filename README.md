@@ -106,17 +106,3 @@ The `usage` command starts Codex app-server in a temporary isolated home for
 each saved account and reads that account's rate-limit data without switching
 the main active login. It always shows the weekly window and also shows the 5h
 window when Codex exposes a 300-minute limit.
-
-## Compatibility: direct PowerShell script usage
-
-The PowerShell script remains supported during the migration to npm CLI:
-
-```powershell
-./set-codex-acc.ps1 save work
-./set-codex-acc.ps1 login personal
-./set-codex-acc.ps1 use work
-./set-codex-acc.ps1 usage
-./set-codex-acc.ps1 usage work
-```
-
-`codex-switch` is the recommended primary interface going forward.
