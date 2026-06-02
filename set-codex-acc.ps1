@@ -197,6 +197,7 @@ function Login-Account {
     $oldXdgConfigHome = $env:XDG_CONFIG_HOME
     $oldHomeDrive = $env:HOMEDRIVE
     $oldHomePath = $env:HOMEPATH
+    $oldCodexHome = if (Test-Path Env:\CODEX_HOME) { $env:CODEX_HOME } else { $null }
     $originalMainAuthExists = Test-Path $authPath
 
     try {
@@ -214,6 +215,7 @@ function Login-Account {
         $env:XDG_CONFIG_HOME = Join-Path $tempRoot ".config"
         $env:HOMEDRIVE = [System.IO.Path]::GetPathRoot($tempRoot).TrimEnd('\')
         $env:HOMEPATH = $tempRoot.Substring([System.IO.Path]::GetPathRoot($tempRoot).Length - 1)
+        $env:CODEX_HOME = $tempCodexDir
 
         Ensure-Dir $env:APPDATA
         Ensure-Dir $env:LOCALAPPDATA
@@ -272,6 +274,14 @@ function Login-Account {
         $env:XDG_CONFIG_HOME = $oldXdgConfigHome
         $env:HOMEDRIVE = $oldHomeDrive
         $env:HOMEPATH = $oldHomePath
+
+        if ($null -ne $oldCodexHome) {
+            $env:CODEX_HOME = $oldCodexHome
+        } else {
+            if (Test-Path Env:\CODEX_HOME) {
+                Remove-Item Env:\CODEX_HOME -Force
+            }
+        }
 
         if (Test-Path $tempRoot) {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
