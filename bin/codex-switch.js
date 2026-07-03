@@ -8,6 +8,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const readline = require("node:readline/promises");
 const net = require("node:net");
 const WebSocket = require("ws");
+const https = require("node:https");
 
 const packageJsonPath = path.resolve(__dirname, "..", "package.json");
 const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
@@ -615,6 +616,67 @@ async function invokeCodexRateLimitsRead(accountPath) {
   }
 }
 
+function fetchResetCredits(accountPath) {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(accountPath)) {
+      return resolve(null);
+    }
+    let auth;
+    try {
+      const content = fs.readFileSync(accountPath, "utf8");
+      auth = JSON.parse(content);
+    } catch (err) {
+      return resolve(null);
+    }
+
+    const accessToken = auth.tokens?.access_token;
+    const accountId = auth.tokens?.account_id;
+    if (!accessToken || !accountId) {
+      return resolve(null);
+    }
+
+    const options = {
+      hostname: "chatgpt.com",
+      path: "/backend-api/wham/rate-limit-reset-credits",
+      method: "GET",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "ChatGPT-Account-ID": accountId,
+        "originator": "Codex Desktop",
+        "User-Agent": "codex-usage-local-script/3.0",
+      },
+      timeout: 10000,
+    };
+
+    const req = https.get(options, (res) => {
+      let data = "";
+      res.on("data", (chunk) => {
+        data += chunk;
+      });
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          return resolve(null);
+        }
+        try {
+          const parsed = JSON.parse(data);
+          resolve(parsed.available_count !== undefined ? parsed.available_count : null);
+        } catch (err) {
+          resolve(null);
+        }
+      });
+    });
+
+    req.on("error", (err) => {
+      resolve(null);
+    });
+
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
 function getRateLimitSnapshots(rateLimitResult) {
   const snapshots = [];
   if (rateLimitResult.rateLimits) {
@@ -712,7 +774,10 @@ function formatUsageWindow(label, window) {
 
 async function getUsageReportLine(accountName, currentAccountName) {
   const accountPath = getAccountFilePath(accountName);
-  const rateLimitResult = await invokeCodexRateLimitsRead(accountPath);
+  const [rateLimitResult, resetsCount] = await Promise.all([
+    invokeCodexRateLimitsRead(accountPath),
+    fetchResetCredits(accountPath)
+  ]);
 
   const weeklyWindow = getRateLimitWindow(rateLimitResult, 10080);
   const fiveHourWindow = getRateLimitWindow(rateLimitResult, 300);
@@ -729,6 +794,10 @@ async function getUsageReportLine(accountName, currentAccountName) {
 
   if (fiveHourWindow && fiveHourWindow.window.windowDurationMins === 300) {
     usageSegments.push(formatUsageWindow("5h", fiveHourWindow.window));
+  }
+
+  if (resetsCount !== null && resetsCount !== undefined) {
+    usageSegments.push(`resets remaining: ${resetsCount}`);
   }
 
   return `${marker} ${accountName}  ${usageSegments.join("  ")}  plan: ${planType}`;
@@ -859,6 +928,7 @@ async function main() {
         throw new Error(`Unknown command '${command}'`);
       }
     }
+    process.exit(0);
   } catch (err) {
     console.error(`\x1b[31mError: ${err.message}\x1b[0m`);
     process.exit(1);
