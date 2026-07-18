@@ -825,13 +825,22 @@ async function showUsage(rawName) {
     }
   }
 
-  for (const account of accounts) {
-    try {
-      const line = await getUsageReportLine(account, current);
-      console.log(line);
-    } catch (err) {
+  // Look up all accounts concurrently. Each account spins up its own isolated
+  // codex app-server in a separate temp home, so there is no shared state and
+  // they are safe to run in parallel. Results are printed in input order.
+  const results = await Promise.allSettled(
+    accounts.map((account) => getUsageReportLine(account, current))
+  );
+
+  for (let i = 0; i < accounts.length; i++) {
+    const account = accounts[i];
+    const result = results[i];
+    if (result.status === "fulfilled") {
+      console.log(result.value);
+    } else {
       const marker = account === current ? "*" : " ";
-      console.log(`\x1b[33m${marker} ${account}  usage lookup failed: ${err.message}\x1b[0m`);
+      const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      console.log(`\x1b[33m${marker} ${account}  usage lookup failed: ${message}\x1b[0m`);
     }
   }
 }
