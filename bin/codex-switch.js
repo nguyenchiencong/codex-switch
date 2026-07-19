@@ -733,6 +733,26 @@ function getRateLimitWindow(rateLimitResult, preferredWindowMinutes) {
   return candidates.sort((a, b) => b.window.windowDurationMins - a.window.windowDurationMins)[0];
 }
 
+function getResetCreditInfo(rateLimitResult) {
+  const rlc = rateLimitResult && rateLimitResult.rateLimitResetCredits;
+  if (!rlc) {
+    return { count: null, expiresAtSeconds: null };
+  }
+
+  const rawCount = rlc.availableCount !== undefined ? rlc.availableCount : rlc.available_count;
+  const count = rawCount !== undefined && rawCount !== null ? rawCount : null;
+
+  const credits = Array.isArray(rlc.credits) ? rlc.credits : [];
+  const pool = credits.filter((c) => (c.status || "available") === "available");
+  const source = pool.length ? pool : credits;
+  const expiries = source
+    .map((c) => (c.expiresAt !== undefined ? c.expiresAt : c.expires_at))
+    .filter((v) => v !== undefined && v !== null);
+  const expiresAtSeconds = expiries.length ? Math.min(...expiries) : null;
+
+  return { count, expiresAtSeconds };
+}
+
 function formatPercent(value) {
   if (Math.abs(value - Math.round(value)) < 0.05) {
     return Math.round(value).toString();
@@ -764,19 +784,55 @@ function formatResetTime(unixSeconds) {
   return `${yyyy}-${MM}-${dd} ${HH}:${mm}:${ss} ${zzz}`;
 }
 
-function formatUsageWindow(label, window) {
-  const usedPercent = window.usedPercent || 0;
-  const remainingPercent = Math.max(0, 100 - usedPercent);
-  const resetText = formatResetTime(window.resetsAt);
-
-  return `${label} remaining: ${formatPercent(remainingPercent)}%  reset: ${resetText}`;
+function visibleLength(str) {
+  return str.replace(/\x1b\[[0-9;]*m/g, "").length;
 }
 
-async function getUsageReportLine(accountName, currentAccountName) {
+function padEndVisible(str, width) {
+  const pad = width - visibleLength(str);
+  return pad > 0 ? str + " ".repeat(pad) : str;
+}
+
+function colorForPercent(percent) {
+  if (percent <= 10) return "\x1b[31m"; // red
+  if (percent <= 50) return "\x1b[33m"; // yellow
+  return "\x1b[32m";                     // green
+}
+
+function formatTimeRemainingShort(unixSeconds) {
+  if (unixSeconds === undefined || unixSeconds === null) return "";
+  const diffMs = unixSeconds * 1000 - Date.now();
+  if (diffMs <= 0) return "now";
+  const totalMinutes = Math.floor(diffMs / 60000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) return `${hours}h ${minutes}m`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return `${days}d ${remHours}h`;
+}
+
+function formatDateOnly(unixSeconds) {
+  if (unixSeconds === undefined || unixSeconds === null) return "";
+  const d = new Date(unixSeconds * 1000);
+  const pad = (n) => n.toString().padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function drawUsageBar(percent, length = 20) {
+  const filled = Math.max(0, Math.min(length, Math.round((percent / 100) * length)));
+  const empty = length - filled;
+  const color = colorForPercent(percent);
+  const bar = `${color}${"█".repeat(filled)}\x1b[90m${"░".repeat(empty)}\x1b[0m`;
+  return `[${bar}] ${color}${formatPercent(percent)}%\x1b[0m`;
+}
+
+async function getUsageReportData(accountName) {
   const accountPath = getAccountFilePath(accountName);
-  const [rateLimitResult, resetsCount] = await Promise.all([
+  const [rateLimitResult, httpResetsCount] = await Promise.all([
     invokeCodexRateLimitsRead(accountPath),
-    fetchResetCredits(accountPath)
+    fetchResetCredits(accountPath),
   ]);
 
   const weeklyWindow = getRateLimitWindow(rateLimitResult, 10080);
@@ -786,21 +842,120 @@ async function getUsageReportLine(accountName, currentAccountName) {
     throw new Error("No usage window was returned by Codex.");
   }
 
-  const planType = weeklyWindow.snapshot.planType || "unknown";
-  const marker = accountName === currentAccountName ? "*" : " ";
-  const usageSegments = [
-    formatUsageWindow("weekly", weeklyWindow.window),
-  ];
+  const hasFiveHour = !!(fiveHourWindow && fiveHourWindow.window.windowDurationMins === 300);
 
-  if (fiveHourWindow && fiveHourWindow.window.windowDurationMins === 300) {
-    usageSegments.push(formatUsageWindow("5h", fiveHourWindow.window));
+  // Reset credits: prefer the richer data embedded in the rate-limit payload
+  // (count + credit expiry), falling back to the HTTP endpoint for the count.
+  const creditInfo = getResetCreditInfo(rateLimitResult);
+  const resetsRemaining =
+    creditInfo.count !== null
+      ? creditInfo.count
+      : httpResetsCount !== null && httpResetsCount !== undefined
+        ? httpResetsCount
+        : null;
+
+  return {
+    name: accountName,
+    plan: weeklyWindow.snapshot.planType || "unknown",
+    weeklyPercent: Math.max(0, 100 - (weeklyWindow.window.usedPercent || 0)),
+    weeklyResetSeconds: weeklyWindow.window.resetsAt,
+    fiveHourPercent: hasFiveHour ? Math.max(0, 100 - (fiveHourWindow.window.usedPercent || 0)) : null,
+    fiveHourResetSeconds: hasFiveHour ? fiveHourWindow.window.resetsAt : null,
+    resetsRemaining,
+    creditExpiresSeconds: creditInfo.expiresAtSeconds,
+  };
+}
+
+function renderUsageDetail(data, isCurrent) {
+  const marker = isCurrent ? " *" : "";
+  console.log(`\nAccount: \x1b[1m${data.name}${marker}\x1b[0m  (plan: \x1b[36m${data.plan}\x1b[0m)\n`);
+
+  const weeklyLabel = "Weekly:".padEnd(9);
+  console.log(`  ${weeklyLabel} ${drawUsageBar(data.weeklyPercent)}`);
+  const weeklyReset = formatResetTime(data.weeklyResetSeconds);
+  const weeklyIn = formatTimeRemainingShort(data.weeklyResetSeconds);
+  console.log(`             \x1b[90mresets ${weeklyReset} (in ${weeklyIn})\x1b[0m`);
+
+  if (data.fiveHourPercent !== null) {
+    const fiveHourLabel = "5h:".padEnd(9);
+    console.log(`  ${fiveHourLabel} ${drawUsageBar(data.fiveHourPercent)}`);
+    const fiveHourReset = formatResetTime(data.fiveHourResetSeconds);
+    const fiveHourIn = formatTimeRemainingShort(data.fiveHourResetSeconds);
+    console.log(`             \x1b[90mresets ${fiveHourReset} (in ${fiveHourIn})\x1b[0m`);
   }
 
-  if (resetsCount !== null && resetsCount !== undefined) {
-    usageSegments.push(`resets remaining: ${resetsCount}`);
+  if (data.resetsRemaining !== null) {
+    const color = data.resetsRemaining > 0 ? "\x1b[32m" : "\x1b[31m";
+    console.log(`\n  Reset credits remaining: ${color}${data.resetsRemaining}\x1b[0m`);
   }
+  if (data.creditExpiresSeconds !== null) {
+    const days = Math.max(0, Math.ceil((data.creditExpiresSeconds * 1000 - Date.now()) / 86400000));
+    const line = `  Credit expires: ${formatDateOnly(data.creditExpiresSeconds)} (in ${formatTimeRemainingShort(data.creditExpiresSeconds)})`;
+    console.log(days <= 3 ? `\x1b[31m${line}\x1b[0m` : `\x1b[90m${line}\x1b[0m`);
+  }
+  console.log();
+}
 
-  return `${marker} ${accountName}  ${usageSegments.join("  ")}  plan: ${planType}`;
+function renderUsageTable(rows, currentAccountName) {
+  const hasFiveHour = rows.some((r) => r.data && r.data.fiveHourPercent !== null);
+  const hasCreditExpiry = rows.some((r) => r.data && r.data.creditExpiresSeconds !== null);
+
+  const percentCell = (p) => `${colorForPercent(p)}${formatPercent(p)}%\x1b[0m`;
+  const resetsCell = (d) =>
+    d.resetsRemaining === null
+      ? "\x1b[90m-\x1b[0m"
+      : d.resetsRemaining > 0
+        ? `\x1b[32m${d.resetsRemaining}\x1b[0m`
+        : `\x1b[31m${d.resetsRemaining}\x1b[0m`;
+  const resetsInCell = (d) =>
+    `\x1b[90m${formatTimeRemainingShort(d.weeklyResetSeconds) || "-"}\x1b[0m`;
+  const creditExpiresCell = (d) => {
+    if (d.creditExpiresSeconds === null) return "\x1b[90m-\x1b[0m";
+    const days = Math.max(0, Math.ceil((d.creditExpiresSeconds * 1000 - Date.now()) / 86400000));
+    return `${days <= 3 ? "\x1b[31m" : "\x1b[90m"}${formatDateOnly(d.creditExpiresSeconds)}\x1b[0m`;
+  };
+
+  const headers = ["Profile", "Plan", "Weekly"];
+  if (hasFiveHour) headers.push("5h");
+  headers.push("Resets", "Resets In");
+  if (hasCreditExpiry) headers.push("Credit Expires");
+
+  const allRows = rows.map((r) => {
+    const isCurrent = r.name === currentAccountName;
+    const profileLabel = r.name + (isCurrent ? " *" : "");
+    const profileCell = isCurrent ? `\x1b[1m${profileLabel}\x1b[0m` : profileLabel;
+
+    if (r.data) {
+      const d = r.data;
+      const cells = [profileCell, `\x1b[36m${d.plan}\x1b[0m`, percentCell(d.weeklyPercent)];
+      if (hasFiveHour) {
+        cells.push(d.fiveHourPercent !== null ? percentCell(d.fiveHourPercent) : "\x1b[90mN/A\x1b[0m");
+      }
+      cells.push(resetsCell(d), resetsInCell(d));
+      if (hasCreditExpiry) cells.push(creditExpiresCell(d));
+      return { cells };
+    }
+
+    const msg = r.error.length > 16 ? `${r.error.slice(0, 13)}...` : r.error;
+    const cells = [profileCell, `\x1b[33m${msg}\x1b[0m`];
+    while (cells.length < headers.length) cells.push("");
+    return { cells };
+  });
+
+  const widths = headers.map((h, i) =>
+    Math.max(h.length, ...allRows.map((row) => visibleLength(row.cells[i] || "")))
+  );
+
+  const sep = `+${widths.map((w) => "-".repeat(w + 2)).join("+")}+`;
+  const headerLine = `| ${headers.map((h, i) => padEndVisible(h, widths[i])).join(" | ")} |`;
+
+  console.log(sep);
+  console.log(`\x1b[1m${headerLine}\x1b[0m`);
+  console.log(sep);
+  for (const row of allRows) {
+    console.log(`| ${row.cells.map((c, i) => padEndVisible(c, widths[i])).join(" | ")} |`);
+  }
+  console.log(sep);
 }
 
 async function showUsage(rawName) {
@@ -829,20 +984,33 @@ async function showUsage(rawName) {
   // codex app-server in a separate temp home, so there is no shared state and
   // they are safe to run in parallel. Results are printed in input order.
   const results = await Promise.allSettled(
-    accounts.map((account) => getUsageReportLine(account, current))
+    accounts.map((account) => getUsageReportData(account))
   );
 
-  for (let i = 0; i < accounts.length; i++) {
-    const account = accounts[i];
+  // Single account -> detailed view with progress bars.
+  if (accounts.length === 1) {
+    const result = results[0];
+    if (result.status === "fulfilled") {
+      renderUsageDetail(result.value, result.value.name === current);
+    } else {
+      const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      console.log(`\x1b[33musage lookup failed for ${accounts[0]}: ${message}\x1b[0m`);
+    }
+    return;
+  }
+
+  // All accounts -> table view.
+  const rows = accounts.map((name, i) => {
     const result = results[i];
     if (result.status === "fulfilled") {
-      console.log(result.value);
-    } else {
-      const marker = account === current ? "*" : " ";
-      const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
-      console.log(`\x1b[33m${marker} ${account}  usage lookup failed: ${message}\x1b[0m`);
+      return { name, data: result.value };
     }
-  }
+    const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+    return { name, data: null, error: message };
+  });
+
+  console.log(`\nScanning usage for ${accounts.length} saved accounts...\n`);
+  renderUsageTable(rows, current);
 }
 
 function showAccounts() {
